@@ -1,0 +1,124 @@
+--- a/bsd/dev/sweet_virtio.c
++++ b/bsd/dev/sweet_virtio.c
+@@ -190,6 +190,113 @@
+     .d_reserved_1=eno_getc, .d_reserved_2=eno_putc, .d_type=D_DISK,
+ };
+ 
++static __attribute__((noinline, used)) void
++sweet_virtio_gpu_probe(vm_offset_t base)
++{
++    int enabled = 0;
++    if (!PE_parse_boot_argn("viogpu_probe", &enabled, sizeof(enabled)) || !enabled) {
++        return;
++    }
++
++    volatile uint32_t *gpu = NULL;
++    for (unsigned int offset = 0; offset < 0x4000; offset += 0x200) {
++        volatile uint32_t *candidate = (volatile uint32_t *)(base + offset);
++        if (candidate[0] == 0x74726976 && candidate[1] == 2 && candidate[2] == 16) {
++            gpu = candidate;
++            break;
++        }
++    }
++    if (!gpu) {
++        printf("SWEET GPU: modern VirtIO GPU absent\n");
++        return;
++    }
++
++#define GR(offset) gpu[(offset) / sizeof(*gpu)]
++    vm_offset_t dma = 0;
++    if (kmem_alloc_contig(kernel_map, &dma, PAGE_SIZE, PAGE_MASK, 0, 0,
++        KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++        printf("SWEET GPU: DMA allocation failed\n");
++        return;
++    }
++
++    ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)dma);
++    if (!page) {
++        printf("SWEET GPU: no physical DMA page\n");
++        kmem_free(kernel_map, dma, PAGE_SIZE);
++        return;
++    }
++    uint64_t pa = ptoa_64(page);
++    unsigned int width = 0, height = 0;
++    const char *failure = "device reset";
++    GR(0x70) = 0;
++    if (GR(0x70)) { goto out; }
++    failure = "feature negotiation";
++    GR(0x70) = 3;
++    GR(0x14) = 1;
++    if (!(GR(0x10) & 1)) { goto out; }
++    GR(0x24) = 0; GR(0x20) = 0;
++    GR(0x24) = 1; GR(0x20) = 1;
++    GR(0x70) = 11;
++    if (!(GR(0x70) & 8)) { goto out; }
++
++    failure = "control queue";
++    GR(0x30) = 0;
++    if (GR(0x34) < 2 || GR(0x44)) { goto out; }
++    GR(0x38) = 2;
++    GR(0x80) = (uint32_t)pa; GR(0x84) = (uint32_t)(pa >> 32);
++    GR(0x90) = (uint32_t)(pa + 0x100); GR(0x94) = (uint32_t)((pa + 0x100) >> 32);
++    GR(0xa0) = (uint32_t)(pa + 0x200); GR(0xa4) = (uint32_t)((pa + 0x200) >> 32);
++    barrier();
++    GR(0x44) = 1;
++    GR(0x70) = 15;
++
++    struct vio_desc *desc = (struct vio_desc *)dma;
++    uint32_t *request = (uint32_t *)(dma + 0x300);
++    volatile uint32_t *response = (volatile uint32_t *)(dma + 0x400);
++    volatile uint16_t *avail = (volatile uint16_t *)(dma + 0x100);
++    volatile uint16_t *used = (volatile uint16_t *)(dma + 0x200);
++    volatile uint32_t *element = (volatile uint32_t *)(dma + 0x204);
++    request[0] = 0x0100; /* GET_DISPLAY_INFO */
++    request[1] = 1;      /* FENCE */
++    request[2] = 1;
++    desc[0] = (struct vio_desc){ pa + 0x300, 24, 1, 1 };
++    desc[1] = (struct vio_desc){ pa + 0x400, 408, 2, 0 };
++    avail[0] = 1;
++    barrier();
++    avail[1] = 1;
++    barrier();
++    GR(0x50) = 0;
++
++    uint64_t deadline;
++    nanoseconds_to_absolutetime(NSEC_PER_SEC, &deadline);
++    deadline += mach_absolute_time();
++    while (!used[1] && mach_absolute_time() < deadline) { delay(1); }
++    barrier();
++    failure = "display info response";
++    if (used[1] == 1 && element[0] == 0 && element[1] == 408 &&
++        response[0] == 0x1101 && (response[1] & 1) && response[2] == 1 && response[3] == 0) {
++        width = response[8];
++        height = response[9];
++        failure = NULL;
++    }
++
++out:
++    GR(0x70) = 0;
++    barrier();
++    if (!GR(0x70)) {
++        kmem_free(kernel_map, dma, PAGE_SIZE);
++    } else {
++        printf("SWEET GPU: reset incomplete, retaining DMA page\n");
++        return;
++    }
++    if (failure) {
++        printf("SWEET GPU: probe failed at %s\n", failure);
++    } else {
++        printf("SWEET GPU: GET_DISPLAY_INFO fence OK (%u x %u)\n", width, height);
++    }
++#undef GR
++}
++
+ static int
+ vio_init(void)
+ {
+@@ -256,6 +363,7 @@
+     devfs_make_node(sv.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "vioroot0");
+     devfs_make_node(makedev(sv.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rvioroot0");
+     sv.ready = true;
++    sweet_virtio_gpu_probe(base);
+     return 0;
+ }
+ int sweet_virtio_rootdev(dev_t *dev);
