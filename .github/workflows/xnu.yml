@@ -77,7 +77,7 @@ jobs:
           done
           "$REAL_IIG" "$@"
           if [[ -n "$impl" && -f "$impl" ]]; then
-            perl -pi -e 's/(\bmessageContent\s*=\s*)rpc\.kernelContent\b/${1}&rpc.message->content/g; s/\brpc\.kernelContent\b/IORPCMessageFromMach(rpc.message, false)/g; s/,\s*\.kernelContent\s*=\s*&[A-Za-z_][A-Za-z_0-9.]*//g' "$impl"
+            perl -pi -e 's/(\bmessageContent\s*=\s*)rpc\.kernelContent\b/${1}reinterpret_cast<decltype(messageContent)>(IORPCMessageFromMach(const_cast<IORPCMessageMach *>(reinterpret_cast<const IORPCMessageMach *>(rpc.message)), false))/g; s/\brpc\.kernelContent\b/IORPCMessageFromMach(rpc.message, false)/g; s/,\s*\.kernelContent\s*=\s*&[A-Za-z_][A-Za-z_0-9.]*//g' "$impl"
           fi
           SH
           chmod +x "$RUNNER_TEMP/iig-xnu8796"
