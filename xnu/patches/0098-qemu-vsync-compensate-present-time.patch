@@ -1,0 +1,42 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -109,5 +109,5 @@
+ 	volatile uint32_t *fPCVideo;    /* QEMU-only reserved input-page video header */
+ 	void beginFrame(void);
+-	void recordVsyncCost(uint64_t started);
++	void scheduleVsync(IOTimerEventSource *sender, uint64_t started);
+ 	void endFrame(uint64_t started);
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+@@ -265,6 +265,7 @@
+  * maximum callback us, flush divisor, version. Phone mappings stay untouched. */
+ void
+-AppleCLCD::recordVsyncCost(uint64_t started)
++AppleCLCD::scheduleVsync(IOTimerEventSource *sender, uint64_t started)
+ {
++	uint32_t interval = SWEET_FB_VSYNC_US;
+ 	if (fPCVideo) {
+ 		uint64_t ns = 0;
+@@ -274,5 +275,8 @@
+ 		fPCVideo[1028] += us;
+ 		if (us > fPCVideo[1029]) { fPCVideo[1029] = us; }
++		/* Account for work already elapsed in this QEMU vsync period. */
++		interval = us < interval - 1000 ? interval - us : 1000;
+ 	}
++	sender->setTimeoutUS(interval);
+ }
+ 
+@@ -313,6 +317,5 @@
+ 			fb->endFrame(now);
+ 		}
+-		fb->recordVsyncCost(now);
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->scheduleVsync(sender, now);
+ 		return;
+ 	}
+@@ -333,5 +336,4 @@
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	fb->recordVsyncCost(now);
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->scheduleVsync(sender, now);
+ }
