@@ -63,7 +63,26 @@ jobs:
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
-          xcrun --find iig
+          real_iig="$(xcrun --find iig)"
+          cat > "$RUNNER_TEMP/iig-xnu8796" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          impl=
+          args=("$@")
+          for ((i=0; i+1<${#args[@]}; i++)); do
+            if [[ "${args[i]}" == --impl ]]; then
+              impl="${args[i+1]}"
+              break
+            fi
+          done
+          "$REAL_IIG" "$@"
+          if [[ -n "$impl" && -f "$impl" ]]; then
+            perl -pi -e 's/\brpc\.kernelContent\b/IORPCMessageFromMach(rpc.message, false)/g; s/,\s*\.kernelContent\s*=\s*&[A-Za-z_][A-Za-z_0-9.]*//g' "$impl"
+          fi
+          SH
+          chmod +x "$RUNNER_TEMP/iig-xnu8796"
+          echo "REAL_IIG=$real_iig" >> "$GITHUB_ENV"
+          echo "IIG=$RUNNER_TEMP/iig-xnu8796" >> "$GITHUB_ENV"
 
       - name: Build
         working-directory: dxb
