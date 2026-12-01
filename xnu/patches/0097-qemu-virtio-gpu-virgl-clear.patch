@@ -1,0 +1,190 @@
+--- a/bsd/dev/sweet_virtio.c
++++ b/bsd/dev/sweet_virtio.c
+@@ -190,5 +190,89 @@
+     .d_reserved_1=eno_getc, .d_reserved_2=eno_putc, .d_type=D_DISK,
+ };
++
++enum { GPU_CLEAR_BYTES = 64 * 64 * sizeof(uint32_t) };
++
++static bool
++sweet_gpu_send(volatile uint32_t *gpu, vm_offset_t dma, uint64_t pa,
++    uint16_t sequence, uint32_t opcode, uint32_t context,
++    const uint32_t *body, size_t body_size, uint32_t expected, uint32_t response_size)
++{
++    struct vio_desc *desc = (struct vio_desc *)dma;
++    uint32_t *request = (uint32_t *)(dma + 0x300);
++    volatile uint32_t *response = (volatile uint32_t *)(dma + 0x400);
++    volatile uint16_t *avail = (volatile uint16_t *)(dma + 0x100);
++    volatile uint16_t *used = (volatile uint16_t *)(dma + 0x200);
++    volatile uint32_t *element = (volatile uint32_t *)(dma + 0x204) +
++        2 * ((sequence - 1) & 1);
++    request[0] = opcode;
++    request[1] = 1; /* VIRTIO_GPU_FLAG_FENCE */
++    request[2] = sequence;
++    request[3] = 0;
++    request[4] = context;
++    request[5] = 0;
++    if (body_size) {
++        memcpy(request + 6, body, body_size);
++    }
++    desc[0] = (struct vio_desc){ pa + 0x300, (uint32_t)(24 + body_size), 1, 1 };
++    desc[1] = (struct vio_desc){ pa + 0x400, response_size, 2, 0 };
++    avail[2 + ((sequence - 1) & 1)] = 0;
++    barrier();
++    avail[1] = sequence;
++    barrier();
++    gpu[0x50 / sizeof(*gpu)] = 0;
++
++    uint64_t deadline;
++    nanoseconds_to_absolutetime(NSEC_PER_SEC, &deadline);
++    deadline += mach_absolute_time();
++    while (used[1] != sequence && mach_absolute_time() < deadline) { delay(1); }
++    barrier();
++    return used[1] == sequence && element[0] == 0 && element[1] == response_size &&
++           response[0] == expected && (response[1] & 1) &&
++           response[2] == sequence && response[3] == 0;
++}
++
++static __attribute__((noinline, used)) bool
++sweet_virtio_gpu_clear(volatile uint32_t *gpu, vm_offset_t dma, uint64_t pa)
++{
++    uint64_t backing = pa + PAGE_SIZE;
++    const uint32_t color = 0xffd16723;
++    const uint32_t create[] = { 1, 2, 64, 64 }; /* B8G8R8X8 */
++    const uint32_t attach[] = { 1, 1, (uint32_t)backing, (uint32_t)(backing >> 32),
++        GPU_CLEAR_BYTES, 0 };
++    const uint32_t context[18] = { 5, 0, 0x61656c63, 0x72 }; /* clear */
++    const uint32_t resource[] = { 1, 0 };
++    const uint32_t submit[] = { 52, 0, (12 << 16) | 47, 1, 0, 0, 0, 0, 64, 64, 1,
++        color, 0, 0, 0 }; /* VIRGL_CCMD_CLEAR_TEXTURE */
++    const uint32_t transfer[] = { 0, 0, 0, 64, 64, 1, 0, 0, 1, 0, 64 * 4, 0 };
++    const struct {
++        uint32_t opcode, context;
++        const uint32_t *body;
++        size_t size;
++    } commands[] = {
++        { 0x0101, 0, create, sizeof(create) },
++        { 0x0106, 0, attach, sizeof(attach) },
++        { 0x0200, 1, context, sizeof(context) },
++        { 0x0202, 1, resource, sizeof(resource) },
++        { 0x0207, 1, submit, sizeof(submit) },
++        { 0x0206, 1, transfer, sizeof(transfer) },
++    };
++    for (unsigned int i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
++        if (!sweet_gpu_send(gpu, dma, pa, (uint16_t)(i + 2), commands[i].opcode,
++            commands[i].context, commands[i].body, commands[i].size, 0x1100, 24)) {
++            printf("SWEET GPU: VirGL command 0x%x failed\n", commands[i].opcode);
++            return false;
++        }
++    }
++
++    volatile uint32_t *pixels = (volatile uint32_t *)(dma + PAGE_SIZE);
++    for (unsigned int i = 0; i < GPU_CLEAR_BYTES / sizeof(*pixels); ++i) {
++        if (pixels[i] != color) {
++            printf("SWEET GPU: VirGL pixel %u mismatch (0x%x)\n", i, pixels[i]);
++            return false;
++        }
++    }
++    return true;
++}
+ 
+ static __attribute__((noinline, used)) void
+ sweet_virtio_gpu_probe(vm_offset_t base)
+@@ -212,8 +296,13 @@
+     }
+ 
+ #define GR(offset) gpu[(offset) / sizeof(*gpu)]
++    bool render = enabled == 2;
++    vm_size_t size = PAGE_SIZE;
++    if (render) {
++        size += round_page(GPU_CLEAR_BYTES);
++    }
+     vm_offset_t dma = 0;
+-    if (kmem_alloc_contig(kernel_map, &dma, PAGE_SIZE, PAGE_MASK, 0, 0,
++    if (kmem_alloc_contig(kernel_map, &dma, size, PAGE_MASK, 0, 0,
+         KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+         printf("SWEET GPU: DMA allocation failed\n");
+         return;
+@@ -222,7 +311,7 @@
+     ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)dma);
+     if (!page) {
+         printf("SWEET GPU: no physical DMA page\n");
+-        kmem_free(kernel_map, dma, PAGE_SIZE);
++        kmem_free(kernel_map, dma, size);
+         return;
+     }
+     uint64_t pa = ptoa_64(page);
+@@ -234,7 +323,9 @@
+     GR(0x70) = 3;
+     GR(0x14) = 1;
+     if (!(GR(0x10) & 1)) { goto out; }
+-    GR(0x24) = 0; GR(0x20) = 0;
++    GR(0x14) = 0;
++    if (render && !(GR(0x10) & 1)) { goto out; }
++    GR(0x24) = 0; GR(0x20) = render ? 1 : 0;
+     GR(0x24) = 1; GR(0x20) = 1;
+     GR(0x70) = 11;
+     if (!(GR(0x70) & 8)) { goto out; }
+@@ -250,41 +341,24 @@
+     GR(0x44) = 1;
+     GR(0x70) = 15;
+ 
+-    struct vio_desc *desc = (struct vio_desc *)dma;
+-    uint32_t *request = (uint32_t *)(dma + 0x300);
++    failure = "display info response";
++    if (!sweet_gpu_send(gpu, dma, pa, 1, 0x0100, 0, NULL, 0, 0x1101, 408)) {
++        goto out;
++    }
+     volatile uint32_t *response = (volatile uint32_t *)(dma + 0x400);
+-    volatile uint16_t *avail = (volatile uint16_t *)(dma + 0x100);
+-    volatile uint16_t *used = (volatile uint16_t *)(dma + 0x200);
+-    volatile uint32_t *element = (volatile uint32_t *)(dma + 0x204);
+-    request[0] = 0x0100; /* GET_DISPLAY_INFO */
+-    request[1] = 1;      /* FENCE */
+-    request[2] = 1;
+-    desc[0] = (struct vio_desc){ pa + 0x300, 24, 1, 1 };
+-    desc[1] = (struct vio_desc){ pa + 0x400, 408, 2, 0 };
+-    avail[0] = 1;
+-    barrier();
+-    avail[1] = 1;
+-    barrier();
+-    GR(0x50) = 0;
+-
+-    uint64_t deadline;
+-    nanoseconds_to_absolutetime(NSEC_PER_SEC, &deadline);
+-    deadline += mach_absolute_time();
+-    while (!used[1] && mach_absolute_time() < deadline) { delay(1); }
+-    barrier();
+-    failure = "display info response";
+-    if (used[1] == 1 && element[0] == 0 && element[1] == 408 &&
+-        response[0] == 0x1101 && (response[1] & 1) && response[2] == 1 && response[3] == 0) {
+-        width = response[8];
+-        height = response[9];
+-        failure = NULL;
++    width = response[8];
++    height = response[9];
++    failure = "VirGL render";
++    if (render && !sweet_virtio_gpu_clear(gpu, dma, pa)) {
++        goto out;
+     }
++    failure = NULL;
+ 
+ out:
+     GR(0x70) = 0;
+     barrier();
+     if (!GR(0x70)) {
+-        kmem_free(kernel_map, dma, PAGE_SIZE);
++        kmem_free(kernel_map, dma, size);
+     } else {
+         printf("SWEET GPU: reset incomplete, retaining DMA page\n");
+         return;
+@@ -293,6 +367,9 @@
+         printf("SWEET GPU: probe failed at %s\n", failure);
+     } else {
+         printf("SWEET GPU: GET_DISPLAY_INFO fence OK (%u x %u)\n", width, height);
++        if (render) {
++            printf("SWEET GPU: VirGL clear verified 4096 pixels\n");
++        }
+     }
+ #undef GR
+ }
